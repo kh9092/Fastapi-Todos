@@ -1,0 +1,21 @@
+# 실행하면 생기는 파일
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+htmlcov/
+fastapi-app/todo.json
+fastapi-app/todo.json.tmp
+fastapi-app/todo.db
+
+# 비밀 값 (비밀번호, API 키)
+.env
+
+# JMeter 결과
+jmeter/report/
+jmeter/results.jtl
+jmeter/jmeter.log
+
+# 가상환경
+venv/
+.venv/

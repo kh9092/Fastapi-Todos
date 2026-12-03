@@ -1,6 +1,6 @@
 {
   "uid": "todo-app-v6",
-  "title": "To-Do 앱 관측 (v7)",
+  "title": "To-Do 앱 관측 (v9)",
   "tags": [
     "todo",
     "v7"
@@ -97,7 +97,7 @@
       "id": 2,
       "type": "stat",
       "title": "저장소 상태",
-      "description": "todo.json 을 읽을 수 있으면 정상, 손상됐으면 손상",
+      "description": "DB 를 읽을 수 있으면 정상, 읽을 수 없으면 이상",
       "datasource": {
         "type": "prometheus",
         "uid": "${ds}"
@@ -149,7 +149,7 @@
                   "index": 0
                 },
                 "0": {
-                  "text": "손상",
+                  "text": "이상",
                   "index": 1
                 }
               }
@@ -848,112 +848,6 @@
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
-          "custom": {
-            "lineWidth": 2,
-            "fillOpacity": 15,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 15,
-      "type": "timeseries",
-      "title": "읽기 캐시 적중률",
-      "description": "목록 조회 중 파일을 다시 읽지 않고 메모리 결과를 쓴 비율 (v7 읽기 캐시). 조회가 없으면 0 으로 표시",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${ds}"
-      },
-      "gridPos": {
-        "x": 0,
-        "y": 28,
-        "w": 12,
-        "h": 8
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${ds}"
-          },
-          "expr": "(100 * sum(rate(todo_cache_total{result=\"hit\"}[$__rate_interval])) / (sum(rate(todo_cache_total[$__rate_interval])) > 0)) or vector(0)",
-          "legendFormat": "적중률",
-          "refId": "A"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percent",
-          "custom": {
-            "lineWidth": 2,
-            "fillOpacity": 15,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 16,
-      "type": "timeseries",
-      "title": "캐시 조회 (분당)",
-      "description": "hit: 캐시 사용, miss: 파일에서 다시 읽음. 쓰기는 캐시를 바로 갱신하므로 miss 는 앱 밖에서 파일이 바뀐 경우와 처음 한 번뿐",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${ds}"
-      },
-      "gridPos": {
-        "x": 12,
-        "y": 28,
-        "w": 12,
-        "h": 8
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${ds}"
-          },
-          "expr": "60 * sum by (result) (rate(todo_cache_total[$__rate_interval]))",
-          "legendFormat": "{{result}}",
-          "refId": "A"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "opm",
           "custom": {
             "lineWidth": 2,
             "fillOpacity": 15,

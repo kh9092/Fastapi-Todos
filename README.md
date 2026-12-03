@@ -11,7 +11,8 @@
 | [v5.0.0](https://github.com/kh9092/Fastapi-Todos/releases/tag/v5.0.0) | 2026-10-10 | OWASP Top 10(2021) 점검 반영: API 키 인증, 입력 제한, 보안 헤더·CSP, 의존성 버전 고정, 감사 로그 |
 | [v6.0.0](https://github.com/kh9092/Fastapi-Todos/releases/tag/v6.0.0) | 2026-11-02 | 관측 가능성: 앱 고유 지표, 알림 규칙 7개, Grafana 대시보드를 코드로 관리 |
 | [v7.0.0](https://github.com/kh9092/Fastapi-Todos/releases/tag/v7.0.0) | 2026-11-10 | 부하 테스트로 찾은 병목을 읽기 캐시로 개선하고 다시 측정 |
-
+| [v8.0.0](https://github.com/kh9092/Fastapi-Todos/releases/tag/v8.0.0) | 배포한 날짜 | 로그 수집: 요청 로그를 Alloy가 읽어 Loki에 저장하고 Grafana에서 조회 |
+| [v9.0.0](https://github.com/kh9092/Fastapi-Todos/releases/tag/v9.0.0) | 배포한 날짜 | 저장소를 JSON 파일에서 PostgreSQL로 전환: 서버를 다시 만들어도 데이터가 남음 |
 ## 구조
 
 ```
@@ -25,7 +26,7 @@ JMeter(가상 사용자) → 앱 → InfluxDB(5초마다 전송) → Grafana
 | 폴더·파일 | 내용 |
 |---|---|
 | `fastapi-app/` | 앱 코드, 단위·통합 테스트, Dockerfile |
-| `docker-compose.yml` | 앱, SonarQube, Prometheus, Grafana, node-exporter, cAdvisor, InfluxDB (JMeter는 `loadtest` 프로파일) |
+| `docker-compose.yml` | 앱, PostgreSQL, SonarQube, Prometheus, Grafana, node-exporter, cAdvisor, InfluxDB (JMeter는 `loadtest` 프로파일) |
 | `prometheus/` | 수집 설정, 알림 규칙 7개와 규칙 단위 테스트 |
 | `grafana/` | 대시보드 JSON (서버가 시작될 때 자동으로 읽힘) |
 | `jmeter/` | 부하 테스트 계획과 실행 이미지 |
@@ -33,8 +34,8 @@ JMeter(가상 사용자) → 앱 → InfluxDB(5초마다 전송) → Grafana
 
 ## 기술 선택과 이유
 
-- **저장 방식**: JSON 파일에 임시 파일로 쓴 뒤 교체(원자적 저장)하고, 쓰기는 락으로 한 번에 하나씩 실행합니다. 쓰다가 끊겨도 원본이 깨지지 않게 하려는 선택입니다.
-- **읽기 캐시(v7)**: 부하 테스트에서 항목 수에 비례해 목록 조회가 느려지는 것을 확인했습니다. 파일이 바뀌지 않았으면 메모리의 결과를 쓰고, 저장할 때 캐시를 바로 갱신하며, 앱 밖에서 파일이 바뀌면(경로, 수정 시각, 크기, inode 비교) 자동으로 다시 읽습니다.
+- **저장 방식(v9)**: PostgreSQL(SQLAlchemy). 표 `todos`에 NOT NULL, 기본값, `priority` 제약(CHECK)을 두고 id는 DB가 매깁니다. 데이터는 `postgres-data` 볼륨에 저장되어 앱이나 DB 컨테이너를 다시 만들어도 남습니다.
+- **캐시 제거(v9)**: v7의 읽기 캐시는 "파일이 바뀌었는지"를 기준으로 했기 때문에 DB에서는 쓸 수 없어 제거했습니다. 지금은 매 요청이 DB를 조회합니다(v7 기록은 Release에 있음). 필요하면 ETag나 버전 번호 방식으로 다시 설계할 수 있습니다.
 - **인증**: 환경 변수 `TODO_API_KEY`가 설정됐을 때만 켜지고, 기본은 기존처럼 열려 있습니다.
 - **정적 분석 기준**: SonarQube Quality Gate(새 코드의 이슈 0건, 커버리지 80% 이상)를 통과해야 배포됩니다.
 
@@ -42,11 +43,11 @@ JMeter(가상 사용자) → 앱 → InfluxDB(5초마다 전송) → Grafana
 
 | 항목 | 결과 |
 |---|---|
-| 단위 테스트 | 75개 통과, `main.py` 커버리지 100% |
+| 단위 테스트 | 82개 통과 (SQLite와 실제 PostgreSQL 16, 양쪽에서 같은 테스트), `main.py` 커버리지 100% |
 | 통합 테스트 | 8개 (실제 서버에 요청) |
 | 알림 규칙 | `promtool` 단위 테스트 9개 시나리오, 규칙을 일부러 망가뜨려 테스트가 잡아내는지 확인 |
-| 캐시 일관성 | 쓰기 6개·읽기 8개 스레드를 6초간 무작위로 실행해 낡은 데이터, 중복 id, 필드 이상 0건 확인 |
-| 읽기 캐시 성능 | 항목 500개, 동시 20명 기준 초당 약 312건 → 약 423건, 중앙값 응답 59ms → 28ms |
+| 데이터 유지 | 서버 프로세스를 끄고 새로 시작해도 항목과 id 번호가 그대로 이어짐 (PostgreSQL) |
+| 항목 상한 | 505번 추가하면 500번 성공(201), 5번 거절(409) |
 
 
 ## 문제를 해결한 기록
@@ -60,11 +61,13 @@ JMeter(가상 사용자) → 앱 → InfluxDB(5초마다 전송) → Grafana
 ```bash
 git clone https://github.com/kh9092/Fastapi-Todos.git
 cd Fastapi-Todos
-docker compose up -d fastapi-app        # 앱만: http://localhost:5001
+docker compose up -d fastapi-app        # 앱 + PostgreSQL: http://localhost:5001
 docker compose up -d                    # 전체 스택 (SonarQube, Prometheus, Grafana 등)
 ```
 
 부하 테스트: `docker compose --profile loadtest run --rm jmeter` (실행 전 `jmeter/report`와 `jmeter/results.jtl`을 지웁니다)
+
+DB 비밀번호는 저장소에 올리지 않는 `.env` 파일에 `POSTGRES_PASSWORD=...`로 둡니다. 없으면 개발용 기본값이 쓰이니 서버에서는 꼭 설정하고, DB가 처음 만들어질 때만 적용되므로 **처음 실행하기 전에** 정하세요.
 
 
 ## 화면

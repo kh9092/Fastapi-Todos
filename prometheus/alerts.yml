@@ -18,7 +18,7 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "todo.json 을 읽을 수 없음 (파일 손상 또는 형식 오류). 앱 로그의 todo.json 오류를 확인"
+          summary: "저장소(DB)를 읽을 수 없음 (DB 연결 또는 표 오류). 앱 로그의 DB 오류를 확인"
 
       - alert: HighErrorRate
         # 5xx(서버 오류) 비율. 요청이 없으면 0/0 = NaN 이라 알림이 울리지 않는다.

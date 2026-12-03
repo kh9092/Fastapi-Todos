@@ -25,7 +25,7 @@ tests:
             exp_annotations:
               summary: "수집 대상 fastapi (fastapi-app:8000) 가 1분 넘게 응답하지 않음"
 
-  # 저장 파일이 손상되면 1분 뒤 알림, 정상일 때는 조용
+  # 저장소(DB)를 읽을 수 없으면 1분 뒤 알림, 정상일 때는 조용
   - interval: 15s
     input_series:
       - series: 'todo_store_readable{job="fastapi", instance="fastapi-app:8000"}'
@@ -42,7 +42,7 @@ tests:
               job: fastapi
               instance: "fastapi-app:8000"
             exp_annotations:
-              summary: "todo.json 을 읽을 수 없음 (파일 손상 또는 형식 오류). 앱 로그의 todo.json 오류를 확인"
+              summary: "저장소(DB)를 읽을 수 없음 (DB 연결 또는 표 오류). 앱 로그의 DB 오류를 확인"
 
   # 5xx 비율이 10% 이면 알림, 오류가 없으면 조용
   - interval: 15s

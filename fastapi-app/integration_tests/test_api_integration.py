@@ -154,11 +154,11 @@ def test_business_metrics_exposed():
     assert "todo_items{" in body
 
 
-# ---------- v7.0.0: 읽기 캐시 ----------
+# ---------- v9.0.0: PostgreSQL ----------
 
-def test_cache_metrics_exposed_and_reads_are_consistent():
-    """배포된 서버에서 추가한 항목이 목록에 바로 보이고, 캐시 지표가 노출되는지 확인한다"""
-    status, created = call("POST", "/todos", {"title": f"cache-{uuid.uuid4().hex[:8]}", "description": "v7"})
+def test_written_item_is_listed_and_store_is_readable():
+    """배포된 서버에서 추가한 항목이 목록에 바로 보이고, 저장소(DB)를 읽을 수 있다고 보고되는지 확인한다"""
+    status, created = call("POST", "/todos", {"title": f"db-{uuid.uuid4().hex[:8]}", "description": "v9"})
     assert status == 201
     todo_id = created["id"]
     try:
@@ -169,4 +169,4 @@ def test_cache_metrics_exposed_and_reads_are_consistent():
         call("DELETE", f"/todos/{todo_id}")
     with urllib.request.urlopen(BASE_URL + "/metrics", timeout=10) as res:
         body = res.read().decode("utf-8")
-    assert 'todo_cache_total{result="hit"}' in body
+    assert "todo_store_readable 1.0" in body                    # DB 를 읽을 수 있다

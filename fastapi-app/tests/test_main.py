@@ -1,25 +1,45 @@
-import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 
 import pytest
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
+from sqlalchemy import delete, inspect, select, text
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 import main
-from main import app, save_todos, load_todos, TodoItem
+from main import app, TodoItem
 
 client = TestClient(app)
 
+
+def load_todos():
+    # 테스트 도우미: DB 에 들어 있는 항목을 id 순서로 읽는다
+    with main.SessionLocal() as db:
+        return [main.to_item(row) for row in db.scalars(select(main.TodoRow).order_by(main.TodoRow.id))]
+
+
+def save_todos(todos):
+    # 테스트 도우미: 표를 비우고 주어진 항목(id 유지)으로 채운다. 원하는 상태를 만들 때 쓴다.
+    with main.SessionLocal() as db:
+        db.execute(delete(main.TodoRow))
+        db.add_all([main.TodoRow(**main.row_values(t)) for t in todos])
+        db.commit()
+        if db.get_bind().dialect.name == "postgresql":
+            # id 를 직접 넣으면 PostgreSQL 의 번호표(시퀀스)가 따라오지 않으므로 맞춰 준다
+            db.execute(text("SELECT setval(pg_get_serial_sequence('todos', 'id'), "
+                            "COALESCE((SELECT MAX(id) FROM todos), 1), (SELECT MAX(id) FROM todos) IS NOT NULL)"))
+            db.commit()
+
+
 @pytest.fixture(autouse=True)
-def setup_and_teardown(tmp_path, monkeypatch):
-    # 실제 todo.json 대신 테스트마다 새 임시 파일 사용 (본인 데이터 보호 + 테스트 간 격리)
-    # TODO_FILE 은 본인 main.py의 파일 경로 변수명에 맞게 수정 (Path 객체 그대로 넘김, str()로 감싸지 않음)
-    monkeypatch.setattr(main, "TODO_FILE", tmp_path / "todo.json")
+def setup_and_teardown(monkeypatch):
+    # 테스트마다 표를 새로 만들어 격리한다 (id 번호도 1부터 다시 시작)
     monkeypatch.delenv("TODO_API_KEY", raising=False)   # 테스트는 기본적으로 인증 없이 시작한다
-    main.STORE_CACHE.reset()                        # [v7] 앞 테스트의 캐시가 남지 않게 비운다
-    save_todos([])  # 테스트 전 초기화 (정리는 tmp_path 와 monkeypatch 가 자동으로 원상 복구)
+    main.Base.metadata.drop_all(main.engine)
+    main.Base.metadata.create_all(main.engine)
 
 def test_get_todos_empty():
     response = client.get("/todos")
@@ -97,15 +117,6 @@ def test_update_todo_priority():
     assert response.json()["priority"] == "high"
     assert load_todos()[0].priority == "high"
 
-def test_load_old_data_without_priority():
-    # v3.0.0 이전에 저장된 todo.json(priority 없음)도 정상적으로 읽혀야 한다
-    old = [{"id": 1, "title": "Old", "description": "", "completed": False}]
-    main.TODO_FILE.write_text(json.dumps(old), encoding="utf-8")
-    response = client.get("/todos")
-    assert response.status_code == 200
-    assert response.json()[0]["priority"] == "normal"
-    assert response.json()[0]["due_date"] == ""
-
 def test_create_todo_with_due_date():
     response = client.post("/todos", json={"title": "Test", "due_date": "2026-12-31"})
     assert response.status_code == 201
@@ -140,11 +151,6 @@ def test_todo_count_limit(monkeypatch):
     assert "최대 2개" in response.json()["detail"]
     assert len(load_todos()) == 2
 
-def test_save_leaves_no_temp_file():
-    client.post("/todos", json={"title": "t"})
-    assert main.TODO_FILE.exists()
-    assert not main.TODO_FILE.with_name("todo.json.tmp").exists()
-
 def test_concurrent_creates_keep_unique_ids():
     # 동시에 20개를 추가해도 id 가 겹치거나 유실되지 않아야 한다 (잠금 검증)
     def create(n):
@@ -156,19 +162,6 @@ def test_concurrent_creates_keep_unique_ids():
     ids = [t.id for t in load_todos()]
     assert len(ids) == 20
     assert sorted(ids) == list(range(1, 21))
-
-def test_corrupted_file_returns_500_and_logs(caplog):
-    main.TODO_FILE.write_text("{ 깨진 json", encoding="utf-8")
-    with caplog.at_level(logging.ERROR, logger="todo"):
-        response = client.get("/todos")
-    assert response.status_code == 500
-    assert "읽을 수 없습니다" in response.json()["detail"]
-    assert any("todo.json" in r.getMessage() for r in caplog.records)
-
-def test_wrong_shape_file_returns_500():
-    main.TODO_FILE.write_text(json.dumps([{"id": 1}]), encoding="utf-8")   # title 이 없는 항목
-    assert client.get("/todos").status_code == 500
-
 
 # ---------- v5.0.0 [A01/A07] API 키 인증 ----------
 
@@ -371,14 +364,6 @@ def test_capacity_ratio(monkeypatch):
 def test_store_is_readable_when_healthy():
     assert sample("todo_store_readable") == 1.0
 
-def test_unreadable_store_is_reported_without_breaking_metrics():
-    main.TODO_FILE.write_text("{ 깨진 json", encoding="utf-8")
-    response = client.get("/metrics")
-    assert response.status_code == 200                 # 수집은 계속 돼야 알림이 울린다
-    assert sample("todo_store_readable") == 0.0
-    assert sample("todo_items", {"state": "active"}) is None
-
-
 # ---------- v6.0.0 관측: 작업 카운터 ----------
 
 def test_operation_series_exist_before_any_request():
@@ -414,79 +399,138 @@ def test_limit_rejections_are_counted(monkeypatch):
     assert sample("todo_operations_total", {"operation": "create"}) == creates + 1
 
 
-# ---------- v7.0.0 읽기 캐시 ----------
+# ---------- v9.0.0 PostgreSQL ----------
 
-def cache_counts():
-    return sample("todo_cache_total", {"result": "hit"}), sample("todo_cache_total", {"result": "miss"})
+def operational_error():
+    return OperationalError("SELECT 1", {}, Exception("연결 실패"))
 
 
-def test_cache_counters_exist_before_any_read():
-    for result in ("hit", "miss"):
-        assert sample("todo_cache_total", {"result": result}) is not None, result
+def test_todos_table_has_expected_columns():
+    columns = {c["name"] for c in inspect(main.engine).get_columns("todos")}
+    assert columns == {"id", "title", "description", "completed", "due_date", "priority"}
 
-def test_second_read_is_served_from_cache():
-    main.STORE_CACHE.reset()
-    hit0, miss0 = cache_counts()
-    client.get("/todos")
-    client.get("/todos")
-    hit1, miss1 = cache_counts()
-    assert miss1 == miss0 + 1       # 처음 한 번만 파일을 읽는다
-    assert hit1 == hit0 + 1
+def test_row_without_optional_columns_gets_defaults():
+    # 표에 title 만 직접 넣어도(예: psql) 나머지 열은 DB 의 기본값으로 채워진다
+    with main.SessionLocal() as db:
+        db.execute(text("INSERT INTO todos (title) VALUES ('direct')"))
+        db.commit()
+    item = client.get("/todos").json()[0]
+    assert item["priority"] == "normal"
+    assert item["due_date"] == ""
+    assert item["description"] == ""
+    assert item["completed"] is False
 
-def test_write_refreshes_cache_so_next_read_is_a_hit():
-    client.post("/todos", json={"title": "a"})
-    hit0, miss0 = cache_counts()
-    body = client.get("/todos").json()
-    hit1, miss1 = cache_counts()
-    assert [t["title"] for t in body] == ["a"]     # 새 내용이 보인다
-    assert hit1 == hit0 + 1                        # 그런데도 파일을 다시 읽지 않았다
-    assert miss1 == miss0
+def test_database_enforces_the_priority_constraint():
+    with main.SessionLocal() as db:
+        db.add(main.TodoRow(title="x", priority="urgent"))
+        with pytest.raises(IntegrityError):
+            db.commit()
 
-def test_update_and_delete_are_visible_through_cache():
+def test_due_date_is_stored_as_a_date_and_returned_as_text():
+    client.post("/todos", json={"title": "d", "due_date": "2030-01-31"})
+    with main.SessionLocal() as db:
+        assert db.scalar(select(main.TodoRow.due_date)) == date(2030, 1, 31)
+    assert client.get("/todos").json()[0]["due_date"] == "2030-01-31"
+
+def test_missing_due_date_is_stored_as_null():
+    client.post("/todos", json={"title": "n"})
+    with main.SessionLocal() as db:
+        assert db.scalar(select(main.TodoRow.due_date)) is None
+
+def test_data_survives_when_connections_are_reset():
+    client.post("/todos", json={"title": "persist"})
+    main.engine.dispose()                         # 연결을 모두 닫는다 (앱을 다시 시작한 것과 비슷)
+    assert [t["title"] for t in client.get("/todos").json()] == ["persist"]
+
+def test_database_error_returns_500_and_logs(caplog):
+    main.Base.metadata.drop_all(main.engine)      # 표가 사라진 상황을 만든다
+    with caplog.at_level(logging.ERROR, logger="todo"):
+        response = client.get("/todos")
+    assert response.status_code == 500
+    assert "읽을 수 없습니다" in response.json()["detail"]
+    assert any("DB 오류" in r.getMessage() for r in caplog.records)
+
+def test_unreadable_store_is_reported_without_breaking_metrics():
+    main.Base.metadata.drop_all(main.engine)
+    response = client.get("/metrics")
+    assert response.status_code == 200            # 수집은 계속 돼야 알림이 울린다
+    assert sample("todo_store_readable") == 0.0
+    assert sample("todo_items", {"state": "active"}) is None
+
+def test_out_of_range_ids_are_not_found_instead_of_failing():
+    for todo_id in (0, -1, main.MAX_ID + 1, 99999999999999999999):
+        assert client.put(f"/todos/{todo_id}", json={"title": "x"}).status_code == 404, todo_id
+        assert client.delete(f"/todos/{todo_id}").status_code == 404, todo_id
+
+def test_database_url_prefers_database_url(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///only-for-test.db")
+    monkeypatch.setenv("POSTGRES_HOST", "ignored")
+    assert main.database_url() == "sqlite:///only-for-test.db"
+
+def test_database_url_is_built_from_postgres_variables(monkeypatch):
+    special = "p@ss/w:rd"                         # 특수문자가 있어도 안전하게 조립된다
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("POSTGRES_HOST", "postgres")
+    monkeypatch.setenv("POSTGRES_USER", "todo_user")
+    monkeypatch.setenv("POSTGRES_PASSWORD", special)
+    monkeypatch.setenv("POSTGRES_DB", "tododb")
+    monkeypatch.setenv("POSTGRES_PORT", "5433")
+    url = main.database_url()
+    assert url.drivername == "postgresql+psycopg"
+    assert (url.host, url.port, url.username, url.database) == ("postgres", 5433, "todo_user", "tododb")
+    assert url.password == special
+
+def test_database_url_defaults_to_a_local_sqlite_file(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_HOST", raising=False)
+    assert str(main.database_url()).endswith("todo.db")
+
+def test_make_engine_for_sqlite_and_postgresql(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///only-for-test.db")
+    sqlite_engine = main.make_engine()
+    assert sqlite_engine.dialect.name == "sqlite"
+    monkeypatch.delenv("DATABASE_URL")
+    monkeypatch.setenv("POSTGRES_HOST", "localhost")
+    pg_engine = main.make_engine()                # 만들기만 하고 접속하지는 않는다
+    assert pg_engine.dialect.name == "postgresql"
+    assert pg_engine.hide_parameters is True      # 오류 로그에 제목 같은 값이 남지 않는다
+    sqlite_engine.dispose()
+    pg_engine.dispose()
+
+def test_init_db_waits_until_the_database_is_ready(monkeypatch):
+    calls = []
+
+    def flaky(_engine):
+        calls.append(1)
+        if len(calls) < 3:
+            raise operational_error()
+
+    monkeypatch.setattr(main.Base.metadata, "create_all", flaky)
+    main.init_db(retries=5, delay=0)
+    assert len(calls) == 3
+
+def test_init_db_gives_up_after_the_last_attempt(monkeypatch):
+    def always_fail(_engine):
+        raise operational_error()
+
+    monkeypatch.setattr(main.Base.metadata, "create_all", always_fail)
+    with pytest.raises(OperationalError):
+        main.init_db(retries=2, delay=0)
+
+def test_app_creates_the_table_on_startup():
+    main.Base.metadata.drop_all(main.engine)
+    with TestClient(app) as started:              # with 로 열면 시작 절차(lifespan)가 실행된다
+        assert started.get("/todos").json() == []
+
+
+def test_update_and_delete_are_visible_in_the_list():
     todo_id = client.post("/todos", json={"title": "before"}).json()["id"]
     client.put(f"/todos/{todo_id}", json={"title": "after"})
     assert client.get("/todos").json()[0]["title"] == "after"
     client.delete(f"/todos/{todo_id}")
     assert client.get("/todos").json() == []
 
-def test_external_edit_invalidates_cache():
-    client.get("/todos")                           # 빈 목록이 캐시에 있다
-    main.TODO_FILE.write_text(json.dumps([{"id": 7, "title": "edited outside"}]), encoding="utf-8")
-    hit0, miss0 = cache_counts()
-    body = client.get("/todos").json()
-    hit1, miss1 = cache_counts()
-    assert body[0]["id"] == 7                      # 앱 밖에서 고친 내용이 보인다
-    assert miss1 == miss0 + 1
-
-def test_cache_is_tied_to_the_file_path(tmp_path, monkeypatch):
-    save_todos([TodoItem(id=1, title="a")])
-    other = tmp_path / "other.json"
-    other.write_text(main.TODO_FILE.read_text(encoding="utf-8"), encoding="utf-8")   # 내용이 같은 다른 파일
-    monkeypatch.setattr(main, "TODO_FILE", other)
-    hit0, miss0 = cache_counts()
-    client.get("/todos")
-    hit1, miss1 = cache_counts()
-    assert miss1 == miss0 + 1                      # 경로가 다르면 내용이 같아도 캐시를 쓰지 않는다
-    assert hit1 == hit0
-
-def test_corrupted_file_after_cache_returns_500_then_recovers():
-    save_todos([TodoItem(id=1, title="a")])
-    assert client.get("/todos").status_code == 200
-    main.TODO_FILE.write_text("{ 깨진 json", encoding="utf-8")
-    assert client.get("/todos").status_code == 500          # 캐시가 있어도 손상을 숨기지 않는다
-    save_todos([TodoItem(id=1, title="a")])
-    assert client.get("/todos").status_code == 200
-
-def test_missing_file_reads_as_empty_list_and_is_not_cached():
-    main.TODO_FILE.unlink()
-    hit0, miss0 = cache_counts()
-    assert client.get("/todos").json() == []
-    assert client.get("/todos").json() == []
-    hit1, miss1 = cache_counts()
-    assert miss1 == miss0 + 2                      # 파일이 없으면 캐시를 쓰지 않고 매번 확인한다
-    assert hit1 == hit0
-
-def test_cached_payload_matches_model_serialization():
+def test_list_matches_model_serialization():
     items = [TodoItem(id=i, title=f"항목 {i}", priority="high", due_date="2030-01-01") for i in range(1, 4)]
     save_todos(items)
     assert client.get("/todos").json() == [i.model_dump() for i in items]
@@ -495,12 +539,6 @@ def test_list_response_keeps_json_headers():
     response = client.get("/todos")
     assert response.headers["content-type"] == "application/json"
     assert response.headers["cache-control"] == "no-store"
-
-def test_load_todos_returns_a_copy():
-    save_todos([TodoItem(id=1, title="a")])
-    first = load_todos()
-    first.append(TodoItem(id=2, title="added only in memory"))
-    assert len(load_todos()) == 1                  # 호출한 쪽이 목록을 고쳐도 캐시는 그대로
 
 def test_reads_stay_consistent_during_concurrent_writes():
     def add(i):
